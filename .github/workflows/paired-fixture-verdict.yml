@@ -1,0 +1,54 @@
+name: Paired commit fixture (not app proof)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [fixture/paired-baseline]
+permissions: {}
+jobs:
+  base:
+    if: github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
+    uses: ./.github/workflows/paired-fixture-test.yml
+    with:
+      revision: ${{ github.event.pull_request.base.sha }}
+  candidate:
+    if: github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
+    uses: ./.github/workflows/paired-fixture-test.yml
+    with:
+      revision: ${{ github.event.pull_request.head.sha }}
+  verdict:
+    name: Paired verdict (fixture)
+    needs: [base, candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Compare complete, commit-bound results
+        env:
+          BASE_JSON: ${{ needs.base.outputs.receipt }}
+          HEAD_JSON: ${{ needs.candidate.outputs.receipt }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          base, head = (json.loads(os.environ[k]) for k in ("BASE_JSON","HEAD_JSON"))
+          expected = {"label", "title", "normalize_flag"}
+          if (base["commit"] != os.environ["BASE_SHA"] or head["commit"] != os.environ["HEAD_SHA"]
+              or set(base["tests"]) != expected or set(head["tests"]) != expected
+              or base["suite"] != head["suite"] or base["runtime"] != head["runtime"]):
+              raise SystemExit("BLOCK: incomplete, stale, or mismatched evidence")
+          changes = {}
+          for name in sorted(expected):
+              a,b = (d["tests"][name] for d in (base,head))
+              if a is None: change = "unchanged_pass" if b is None else "new_regression"
+              elif b is None: change = "fixed"
+              else: change = "pre_existing_failure" if a == b else "changed_failure"
+              changes[name] = change
+          blocked = any(x in ("new_regression","changed_failure") for x in changes.values())
+          report = {"base":base["commit"],"head":head["commit"],"tests":changes,
+                    "decision":"block" if blocked else "pass","scope":"two GitHub runners, inert synthetic data only"}
+          line = json.dumps(report, sort_keys=True)
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
+              print("### Paired fixture verdict\n\n```json\n"+line+"\n```",file=f)
+          raise SystemExit(int(blocked))
+          PY
