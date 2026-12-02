@@ -1,0 +1,52 @@
+name: Differential evidence fixture (not app proof)
+on:
+  push:
+    branches:
+      - fixture/differential-actions-proof
+    paths:
+      - .github/workflows/differential-evidence-fixture.yml
+permissions: {}
+jobs:
+  fixture-verdict:
+    name: Synthetic differential verdict
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Compare two benign fixture variants
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          before = {"label": lambda x: x.strip().upper(),
+                    "title": lambda x: x,
+                    "normalize_flag": lambda x: x}
+          after = {"label": lambda x: x.strip().lower(),
+                   "title": lambda x: x,
+                   "normalize_flag": lambda x: x.strip()}
+          suite = {"label": (" a ", "A"), "title": ("abc", "Abc"), "normalize_flag": (" y ", "y")}
+          changes = {}
+          for name, (value, expected) in suite.items():
+              a, b = before[name](value), after[name](value)
+              if a == expected:
+                  change = "unchanged_pass" if b == expected else "new_regression"
+              elif b == expected:
+                  change = "fixed"
+              else:
+                  change = "pre_existing_failure" if a == b else "changed_failure"
+              changes[name] = change
+          head = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[0-9a-f]{40}", head):
+              raise SystemExit("Missing fixture SHA")
+          blocked = any(x in {"new_regression", "changed_failure"} for x in changes.values())
+          evidence = {"commit": head, "tests": changes,
+                      "decision": "block" if blocked else "pass",
+                      "scope": "synthetic fixture executed by GitHub Actions; not a Patch Police App Check Run"}
+          print(json.dumps(evidence, sort_keys=True))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print("### Synthetic fixture only", file=out)
+              print("", file=out)
+              print("Base and candidate are test functions defined in the workflow, not production code or separate commit checkouts.", file=out)
+              print("", file=out)
+              print("```json", json.dumps(evidence, indent=2, sort_keys=True), "```", sep="\n", file=out)
+          raise SystemExit(1 if blocked else 0)
+          PY
