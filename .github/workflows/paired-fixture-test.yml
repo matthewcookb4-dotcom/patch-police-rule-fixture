@@ -1,0 +1,44 @@
+name: Test one inert paired fixture revision
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+    outputs:
+      receipt:
+        value: ${{ jobs.test.outputs.receipt }}
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      receipt: ${{ steps.test.outputs.receipt }}
+    steps:
+      - id: test
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,platform,re,urllib.request
+          sha = os.environ["REVISION"]
+          if not re.fullmatch("[0-9a-f]{40}",sha): raise SystemExit("bad commit identity")
+          url = "https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture/"+sha+"/paired-fixture/customer-labels.json"
+          with urllib.request.urlopen(url,timeout=15) as response:
+              raw = response.read(4097)
+          if len(raw)>4096: raise SystemExit("fixture exceeds limit")
+          received = json.loads(raw)
+          expected = {"label":"A","title":"Abc","normalize_flag":"y"}
+          if set(received)!=set(expected) or not all(isinstance(v,str) and len(v)<80 for v in received.values()):
+              raise SystemExit("invalid fixture schema")
+          def digest(x):
+              return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          tests = {k:None if received[k]==v else digest([k,v,received[k]]) for k,v in expected.items()}
+          receipt = {"commit":sha,"source_sha256":hashlib.sha256(raw).hexdigest(),
+                     "tests":tests,"suite":digest(expected),
+                     "runtime":[platform.python_version(),os.environ.get("ImageOS"),os.environ.get("ImageVersion")]}
+          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as f:
+              print("receipt="+json.dumps(receipt,sort_keys=True,separators=(",",":")),file=f)
+          print(json.dumps(receipt,sort_keys=True))
+          PY
