@@ -12,21 +12,28 @@ permissions: {}
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     outputs:
       receipt: ${{ steps.test.outputs.receipt }}
     steps:
       - id: test
+        shell: bash
         env:
           REVISION: ${{ inputs.revision }}
+          FIXTURE_IMAGE: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
         run: |
-          python3 - <<'PY'
-          import hashlib,json,os,platform,re,urllib.request
-          sha = os.environ["REVISION"]
-          if not re.fullmatch("[0-9a-f]{40}",sha): raise SystemExit("bad commit identity")
-          url = "https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture/"+sha+"/paired-fixture/customer-labels.json"
-          with urllib.request.urlopen(url,timeout=15) as response:
-              raw = response.read(4097)
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          bundle="$(mktemp -d)"
+          trap 'rm -rf "$bundle"' EXIT
+          chmod 755 "$bundle"
+          curl --fail --silent --show-error --max-time 15 --max-filesize 4096 \
+            "https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture/$REVISION/paired-fixture/customer-labels.json" \
+            -o "$bundle/input.json"
+          cat > "$bundle/check.py" <<'PY'
+          import hashlib, json, os, platform
+          from pathlib import Path
+          raw = Path("/fixture/input.json").read_bytes()
           if len(raw)>4096: raise SystemExit("fixture exceeds limit")
           received = json.loads(raw)
           expected = {"label":"A","title":"Abc","normalize_flag":"y"}
@@ -35,10 +42,19 @@ jobs:
           def digest(x):
               return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(",",":")).encode()).hexdigest()
           tests = {k:None if received[k]==v else digest([k,v,received[k]]) for k,v in expected.items()}
-          receipt = {"commit":sha,"source_sha256":hashlib.sha256(raw).hexdigest(),
-                     "tests":tests,"suite":digest(expected),
-                     "runtime":[platform.python_version(),os.environ.get("ImageOS"),os.environ.get("ImageVersion")]}
-          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as f:
-              print("receipt="+json.dumps(receipt,sort_keys=True,separators=(",",":")),file=f)
-          print(json.dumps(receipt,sort_keys=True))
+          runtime = [platform.python_version(), platform.machine(), os.environ["FIXTURE_IMAGE"]]
+          if runtime[:2] != ["3.12.16","x86_64"]:
+              raise SystemExit("unexpected fixture runtime")
+          print(json.dumps({"commit":os.environ["REVISION"],"source_sha256":hashlib.sha256(raw).hexdigest(),
+              "tests":tests,"suite":digest(expected),"runtime":runtime},sort_keys=True,separators=(",",":")))
           PY
+          chmod 644 "$bundle/input.json" "$bundle/check.py"
+          docker pull --platform linux/amd64 "$FIXTURE_IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$FIXTURE_IMAGE" | grep -F 'sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d'
+          receipt="$(docker run --rm --pull never --platform linux/amd64 \
+            --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 32 --memory 128m --cpus 1 --user 65534:65534 \
+            --mount "type=bind,src=$bundle,dst=/fixture,readonly" \
+            --env REVISION --env FIXTURE_IMAGE "$FIXTURE_IMAGE" python3 -I -B /fixture/check.py)"
+          printf 'receipt=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$receipt"
