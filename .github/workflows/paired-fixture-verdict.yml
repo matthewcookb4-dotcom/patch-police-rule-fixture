@@ -11,8 +11,7 @@ jobs:
     with:
       revision: ${{ github.event.pull_request.base.sha }}
   candidate:
-    # Temporary negative control: withhold candidate evidence.
-    if: false && github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
+    if: github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
     uses: ./.github/workflows/paired-fixture-test.yml
     with:
       revision: ${{ github.event.pull_request.head.sha }}
