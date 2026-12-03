@@ -1,0 +1,96 @@
+name: Collect vendor update receipts
+on:
+  push:
+    branches: [fixture/vendor-update-proof]
+permissions: {}
+jobs:
+  measure:
+    if: github.repository_id == '1470310219'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, candidate]
+    env:
+      IMAGE: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+      SIDE: ${{ matrix.side }}
+    steps:
+      - name: Collect isolated evidence with matched runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(mktemp -d)"
+          trap 'rm -rf "$bundle"' EXIT
+          chmod 755 "$bundle"
+          mkdir -m 777 "$bundle/wheels"
+          if [[ "$SIDE" == base ]]; then
+            echo 'Jinja2==3.1.5 --hash=sha256:aba0f4dc9ed8013c424088f68a5c226f7d6097ed89b246d7749c2ec4175c6adb' > "$bundle/pins.txt"
+          else
+            echo 'Jinja2==3.1.6 --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67' > "$bundle/pins.txt"
+          fi
+          echo 'MarkupSafe==3.0.3 --hash=sha256:d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d' >> "$bundle/pins.txt"
+          cat > "$bundle/contract.py" <<'PY'
+          import hashlib, json, os, platform, sys
+          from importlib.metadata import version
+          from pathlib import Path
+          
+          sys.path.insert(0, "/deps")
+          from jinja2 import DictLoader, Environment, StrictUndefined, UndefinedError
+          
+          env = Environment(autoescape=True, undefined=StrictUndefined,
+              loader=DictLoader({"item": "{{ title }}", "page": "<p>{% include 'item' %}</p>",
+                  "base": "<main>{% block body %}{% endblock %}</main>",
+                  "derived": "{% extends 'base' %}{% block body %}{{ title }}{% endblock %}"}))
+          def render(text, **values):
+              return env.from_string(text).render(**values)
+          def missing():
+              try:
+                  render("{{ missing }}")
+              except UndefinedError:
+                  return True
+              return False
+          
+          cases = {
+              "plain": ("Hi Dana", render("Hi {{ who }}", who="Dana")),
+              "escaping": ("&lt;North&gt; &amp; South", render("{{ name }}", name="<North> & South")),
+              "loop": ("a,b", render("{{ items|join(',') }}", items=["a", "b"])),
+              "include": ("<p>A &amp; B</p>", env.get_template("page").render(title="A & B")),
+              "inheritance": ("<main>Ready</main>", env.get_template("derived").render(title="Ready")),
+              "missing_field": (True, missing()),
+              "unicode": ("Café", render("{{ label }}", label="Café")),
+              "legacy_format": ("NORTH", render("{{ label }}", label="North")),
+          }
+          def stable(value):
+              return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          wheels = {f.name: digest(f.read_bytes()) for f in sorted(Path("/fixture/wheels").glob("*.whl"))}
+          receipt = {
+              "revision": os.environ["GITHUB_SHA"], "side": os.environ["SIDE"],
+              "python": platform.python_version(), "arch": platform.machine(), "image": os.environ["IMAGE"],
+              "versions": {k: version(k) for k in ("Jinja2", "MarkupSafe")},
+              "suite": digest(Path(__file__).read_bytes()), "wheels": wheels,
+              "tests": {k: {"passed": want == got, "observed": digest(stable(got))}
+                  for k, (want, got) in cases.items()},
+          }
+          print("PP_RECEIPT " + stable(receipt).decode())
+          PY
+          chmod 644 "$bundle/pins.txt" "$bundle/contract.py"
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker run --rm --pull never --platform linux/amd64 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+            --mount "type=bind,src=$bundle/pins.txt,dst=/pins.txt,readonly" \
+            --mount "type=bind,src=$bundle/wheels,dst=/wheels" "$IMAGE" \
+            python -m pip --disable-pip-version-check --no-cache-dir download --index-url https://pypi.org/simple \
+              --retries 1 --timeout 10 --only-binary=:all: --require-hashes --no-deps --dest /wheels -r /pins.txt
+          docker run --rm --pull never --platform linux/amd64 --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=32m --tmpfs /deps:rw,nosuid,nodev,size=32m,mode=1777 \
+            --mount "type=bind,src=$bundle,dst=/fixture,readonly" \
+            --env SIDE --env IMAGE --env GITHUB_SHA "$IMAGE" sh -ec '
+              python -m pip --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: \
+                --find-links /fixture/wheels --require-hashes --no-deps --no-compile --target /deps -r /fixture/pins.txt
+              python -I -B /fixture/contract.py
+            '
