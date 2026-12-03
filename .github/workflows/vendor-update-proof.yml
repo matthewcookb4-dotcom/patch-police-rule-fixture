@@ -23,6 +23,9 @@ jobs:
           curl --fail --silent --show-error --max-time 15 --max-filesize 1024 \
             "https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture/$GITHUB_SHA/vendor-pilot/approved-update.json" \
             -o "$work/request.json"
+          curl --fail --silent --show-error --max-time 15 --max-filesize 65536 \
+            -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' \
+            'https://api.github.com/advisories/GHSA-cpwx-vrp4-4pq7' -o "$work/vendor.json"
           cat > "$work/control.py" <<'PY'
           import difflib
           import hashlib
@@ -42,7 +45,7 @@ jobs:
           root = Path(sys.argv[2])
           revision = os.environ["GITHUB_SHA"]
           image = os.environ["IMAGE"]
-          allowed = {"schema": 1, "advisory": "GHSA-cpwx-vrp4-4pq7"}
+          allowed = {"schema": 2, "advisory": "GHSA-cpwx-vrp4-4pq7", "installed": "3.1.5"}
           source = "https://github.com/pallets/jinja/security/advisories/GHSA-cpwx-vrp4-4pq7"
           old = "aba0f4dc9ed8013c424088f68a5c226f7d6097ed89b246d7749c2ec4175c6adb"
           new = "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
@@ -51,10 +54,55 @@ jobs:
           suites = {"plain","escaping","loop","include","inheritance","missing_field","unicode","legacy_format"}
           require(encode(json.loads((root/"request.json").read_bytes())) == encode(allowed),
                   "request is outside this pilot's approved vendor update")
+          def advisory_evidence(record):
+              ident = "GHSA-cpwx-vrp4-4pq7"
+              vendor = "https://api.github.com/repos/pallets/jinja/security-advisories/" + ident
+              if (record.get("ghsa_id"), record.get("cve_id"), record.get("type"),
+                  record.get("repository_advisory_url")) != (ident,"CVE-2025-27516","reviewed",vendor):
+                  raise ValueError("advisory origin or identity mismatch")
+              if "withdrawn_at" not in record or record["withdrawn_at"] is not None:
+                  raise ValueError("advisory is withdrawn or has no withdrawal status")
+              packages = [v for v in record["vulnerabilities"]
+                          if v.get("package",{}).get("ecosystem") == "pip"
+                          and v["package"].get("name","").lower() == "jinja2"]
+              if len(packages) != 1:
+                  raise ValueError("advisory does not uniquely identify this package")
+              affected = packages[0].get("vulnerable_version_range", "").replace(" ", "")
+              fixed = packages[0].get("first_patched_version")
+              if affected != "<=3.1.5" or fixed != "3.1.6":
+                  raise ValueError("advisory does not confirm the approved installed and fixed versions")
+              return {"id":ident,"cve":record["cve_id"],"upstream":vendor,
+                      "affected":affected,"fixed":fixed,"updated_at":record["updated_at"]}
+          try:
+              record = json.loads((root/"vendor.json").read_bytes())
+              advisory = advisory_evidence(record)
+          except (ValueError, TypeError, KeyError, AttributeError) as error:
+              raise SystemExit("BLOCK: vendor advisory evidence rejected") from None
+          if sys.argv[1] == "plan":
+              import copy
+              controls = []
+              wrong = copy.deepcopy(record)
+              wrong["repository_advisory_url"] = "https://example.invalid/"
+              controls.append(wrong)
+              wrong = copy.deepcopy(record)
+              wrong["withdrawn_at"] = "2026-12-01T00:00:00Z"
+              controls.append(wrong)
+              wrong = copy.deepcopy(record)
+              for entry in wrong["vulnerabilities"]:
+                  entry["first_patched_version"] = "0.0.0"
+              controls.append(wrong)
+              for wrong in controls:
+                  try:
+                      advisory_evidence(wrong)
+                  except ValueError:
+                      continue
+                  raise SystemExit("BLOCK: advisory rejection control failed")
+              print("Advisory controls passed: wrong origin, withdrawn, wrong patch.", file=sys.stderr)
           locks = {side: f"Jinja2=={version} --hash=sha256:{digest}\nMarkupSafe==3.0.3 --hash=sha256:{shared}\n"
                    for side, (version,digest) in scenarios.items()}
           plan = {"advisory": allowed["advisory"], "source": source, "revision": revision,
-                  "image": image, "suite": sha((root/"contract.py").read_bytes()),
+                  "image": image, "advisory_confirmation": advisory,
+                  "suite": sha((root/"contract.py").read_bytes()),
                   "lock": {side:sha(lock.encode()) for side,lock in locks.items()},
                   "versions": {side:version for side,(version,_) in scenarios.items()},
                   "diff": "".join(difflib.unified_diff(locks["base"].splitlines(True),
