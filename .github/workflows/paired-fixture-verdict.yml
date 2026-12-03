@@ -11,16 +11,40 @@ jobs:
     with:
       revision: ${{ github.event.pull_request.base.sha }}
   candidate:
-    if: github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
+    # Temporary negative control: withhold candidate evidence.
+    if: false && github.event.repository.id == 1470310219 && github.event.pull_request.head.repo.id == 1470310219 && github.event.pull_request.head.ref == 'fixture/paired-candidate'
     uses: ./.github/workflows/paired-fixture-test.yml
     with:
       revision: ${{ github.event.pull_request.head.sha }}
   verdict:
     name: Paired verdict (fixture)
     needs: [base, candidate]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
+      - name: Require both test jobs to finish successfully
+        env:
+          REPO_ID: ${{ github.event.repository.id }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_RESULT: ${{ needs.base.result }}
+          HEAD_RESULT: ${{ needs.candidate.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPO_ID" != 1470310219 || "$HEAD_REPO_ID" != 1470310219 || \
+                "$EVENT_NAME" != pull_request || "$BASE_REF" != fixture/paired-baseline || \
+                "$HEAD_REF" != fixture/paired-candidate ]]; then
+            printf '%s\n' 'BLOCK: unexpected fixture event or repository' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ "$BASE_RESULT" != success || "$HEAD_RESULT" != success ]]; then
+            printf 'BLOCK: incomplete paired evidence (base=%s, candidate=%s)\n' \
+              "$BASE_RESULT" "$HEAD_RESULT" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Compare complete, commit-bound results
         env:
           BASE_JSON: ${{ needs.base.outputs.receipt }}
@@ -30,7 +54,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os
-          base, head = (json.loads(os.environ[k]) for k in ("BASE_JSON","HEAD_JSON"))
+          try:
+              base, head = (json.loads(os.environ[k]) for k in ("BASE_JSON","HEAD_JSON"))
+          except json.JSONDecodeError:
+              raise SystemExit("BLOCK: missing or malformed paired evidence")
           expected = {"label", "title", "normalize_flag"}
           if (base["commit"] != os.environ["BASE_SHA"] or head["commit"] != os.environ["HEAD_SHA"]
               or set(base["tests"]) != expected or set(head["tests"]) != expected
