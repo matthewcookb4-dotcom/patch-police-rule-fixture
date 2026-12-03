@@ -1,36 +1,112 @@
-name: Collect vendor update receipts
+name: Patch Police vendor pilot
 on:
   push:
     branches: [fixture/vendor-update-proof]
+    paths: [vendor-pilot/approved-update.json]
 permissions: {}
 jobs:
-  measure:
-    if: github.repository_id == '1470310219'
+  patch-police:
+    if: github.repository_id == '1470310219' && github.ref == 'refs/heads/fixture/vendor-update-proof'
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [base, candidate]
+    timeout-minutes: 5
     env:
       IMAGE: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
-      SIDE: ${{ matrix.side }}
     steps:
-      - name: Collect isolated evidence with matched runtime
+      - name: Generate plan, collect isolated evidence, decide
         shell: bash
         run: |
           set -euo pipefail
-          bundle="$(mktemp -d)"
-          trap 'rm -rf "$bundle"' EXIT
-          chmod 755 "$bundle"
-          mkdir -m 777 "$bundle/wheels"
-          if [[ "$SIDE" == base ]]; then
-            echo 'Jinja2==3.1.5 --hash=sha256:aba0f4dc9ed8013c424088f68a5c226f7d6097ed89b246d7749c2ec4175c6adb' > "$bundle/pins.txt"
-          else
-            echo 'Jinja2==3.1.6 --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67' > "$bundle/pins.txt"
-          fi
-          echo 'MarkupSafe==3.0.3 --hash=sha256:d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d' >> "$bundle/pins.txt"
-          cat > "$bundle/contract.py" <<'PY'
+          work="$(mktemp -d)"
+          trap 'rc=$?; if (( rc != 0 )); then printf "%s\n" "BLOCK: Patch Police did not obtain acceptable evidence. See the failed step output." >> "$GITHUB_STEP_SUMMARY"; fi; rm -rf "$work"' EXIT
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          export EXECUTION="$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          curl --fail --silent --show-error --max-time 15 --max-filesize 1024 \
+            "https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture/$GITHUB_SHA/vendor-pilot/approved-update.json" \
+            -o "$work/request.json"
+          cat > "$work/control.py" <<'PY'
+          import difflib
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          def encode(obj):
+              return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def require(ok, msg):
+              if not ok:
+                  raise SystemExit("BLOCK: " + msg)
+          root = Path(sys.argv[2])
+          revision = os.environ["GITHUB_SHA"]
+          image = os.environ["IMAGE"]
+          allowed = {"schema": 1, "advisory": "GHSA-cpwx-vrp4-4pq7"}
+          source = "https://github.com/pallets/jinja/security/advisories/GHSA-cpwx-vrp4-4pq7"
+          old = "aba0f4dc9ed8013c424088f68a5c226f7d6097ed89b246d7749c2ec4175c6adb"
+          new = "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
+          shared = "d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d"
+          scenarios = {"base": ("3.1.5", old), "candidate": ("3.1.6", new)}
+          suites = {"plain","escaping","loop","include","inheritance","missing_field","unicode","legacy_format"}
+          require(encode(json.loads((root/"request.json").read_bytes())) == encode(allowed),
+                  "request is outside this pilot's approved vendor update")
+          locks = {side: f"Jinja2=={version} --hash=sha256:{digest}\nMarkupSafe==3.0.3 --hash=sha256:{shared}\n"
+                   for side, (version,digest) in scenarios.items()}
+          plan = {"advisory": allowed["advisory"], "source": source, "revision": revision,
+                  "image": image, "suite": sha((root/"contract.py").read_bytes()),
+                  "lock": {side:sha(lock.encode()) for side,lock in locks.items()},
+                  "versions": {side:version for side,(version,_) in scenarios.items()},
+                  "diff": "".join(difflib.unified_diff(locks["base"].splitlines(True),
+                             locks["candidate"].splitlines(True), "baseline.lock", "candidate.lock"))}
+          plan_sha = sha(encode(plan))
+          if sys.argv[1] == "plan":
+              for side,lock in locks.items():
+                  (root/(side+".lock")).write_text(lock)
+              print(plan_sha)
+              raise SystemExit(0)
+          require(sys.argv[1] == "verify", "unknown controller phase")
+          results = {}
+          for side,(version,digest) in scenarios.items():
+              path = root/(side+".log")
+              require(path.is_file() and path.stat().st_size < 65536, "missing or oversized worker output")
+              rows = [line.removeprefix("PP_RECEIPT ") for line in path.read_text().splitlines()
+                      if line.startswith("PP_RECEIPT ")]
+              require(len(rows) == 1, "worker must emit exactly one receipt")
+              r = json.loads(rows[0])
+              require((r["side"],r["revision"],r["image"],r["python"],r["arch"],r["suite"],
+                       r["plan"],r["execution"],r["lock"]) ==
+                      (side,revision,image,"3.12.16","x86_64",plan["suite"],plan_sha,
+                       os.environ["EXECUTION"],plan["lock"][side]), "receipt binding mismatch")
+              require(r["versions"] == {"Jinja2":version, "MarkupSafe":"3.0.3"}, "wrong installed version")
+              require(r["wheels"] == {f"jinja2-{version}-py3-none-any.whl":digest,
+                 "markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl":shared},
+                 "wrong wheel digest")
+              require(set(r["tests"]) == suites, "incomplete test coverage")
+              for v in r["tests"].values():
+                  require(type(v["passed"]) is bool and isinstance(v["observed"],str)
+                          and re.fullmatch("[a-f0-9]{64}",v["observed"]), "invalid test output")
+              results[side] = r["tests"]
+          tests = {}
+          for name in sorted(suites):
+              a,b = [results[s][name] for s in ("base","candidate")]
+              if a["passed"] and not b["passed"]: tests[name] = "new_regression"
+              elif not a["passed"] and b["passed"]: tests[name] = "fixed"
+              elif a["observed"] != b["observed"]: tests[name] = "behavior_changed"
+              else: tests[name] = "unchanged_pass" if b["passed"] else "pre_existing_failure"
+          blocked = any(t in {"new_regression","behavior_changed"} for t in tests.values())
+          report = {"verdict":"BLOCK" if blocked else "REVIEW_READY", "merge_authorized":False,
+                    "plan_sha256":plan_sha,"plan":plan,"tests":tests,
+                    "limits":["advisory version match only; exploitability not tested","demo suite only"]}
+          print("PP_VERDICT " + encode(report).decode())
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as stream:
+              print("### Patch Police: " + report["verdict"], file=stream)
+              print("\nHuman merge review required. " + str(list(tests.values()).count("unchanged_pass")) +
+                    " checks unchanged and passing; " + str(list(tests.values()).count("pre_existing_failure")) +
+                    " pre-existing failures.\n\n```json\n" + json.dumps(report,indent=2) + "\n```",file=stream)
+          raise SystemExit(int(blocked))
+          PY
+          cat > "$work/contract.py" <<'PY'
           import hashlib, json, os, platform, sys
           from importlib.metadata import version
           from pathlib import Path
@@ -68,6 +144,8 @@ jobs:
           wheels = {f.name: digest(f.read_bytes()) for f in sorted(Path("/fixture/wheels").glob("*.whl"))}
           receipt = {
               "revision": os.environ["GITHUB_SHA"], "side": os.environ["SIDE"],
+              "plan": os.environ["PLAN_SHA"], "execution": os.environ["EXECUTION"],
+              "lock": digest(Path("/fixture/pins.txt").read_bytes()),
               "python": platform.python_version(), "arch": platform.machine(), "image": os.environ["IMAGE"],
               "versions": {k: version(k) for k in ("Jinja2", "MarkupSafe")},
               "suite": digest(Path(__file__).read_bytes()), "wheels": wheels,
@@ -76,21 +154,31 @@ jobs:
           }
           print("PP_RECEIPT " + stable(receipt).decode())
           PY
-          chmod 644 "$bundle/pins.txt" "$bundle/contract.py"
+          export PLAN_SHA="$(python3 "$work/control.py" plan "$work")"
           docker pull --platform linux/amd64 "$IMAGE"
-          docker run --rm --pull never --platform linux/amd64 --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
-            --tmpfs /tmp:rw,nosuid,nodev,size=32m \
-            --mount "type=bind,src=$bundle/pins.txt,dst=/pins.txt,readonly" \
-            --mount "type=bind,src=$bundle/wheels,dst=/wheels" "$IMAGE" \
-            python -m pip --disable-pip-version-check --no-cache-dir download --index-url https://pypi.org/simple \
-              --retries 1 --timeout 10 --only-binary=:all: --require-hashes --no-deps --dest /wheels -r /pins.txt
-          docker run --rm --pull never --platform linux/amd64 --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
-            --tmpfs /tmp:rw,nosuid,nodev,size=32m --tmpfs /deps:rw,nosuid,nodev,size=32m,mode=1777 \
-            --mount "type=bind,src=$bundle,dst=/fixture,readonly" \
-            --env SIDE --env IMAGE --env GITHUB_SHA "$IMAGE" sh -ec '
-              python -m pip --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: \
-                --find-links /fixture/wheels --require-hashes --no-deps --no-compile --target /deps -r /fixture/pins.txt
-              python -I -B /fixture/contract.py
-            '
+          for SIDE in base candidate; do
+            export SIDE
+            bundle="$work/$SIDE"
+            mkdir -m 755 "$bundle"
+            mkdir -m 777 "$bundle/wheels"
+            cp "$work/$SIDE.lock" "$bundle/pins.txt"
+            cp "$work/contract.py" "$bundle/contract.py"
+            chmod 644 "$bundle/pins.txt" "$bundle/contract.py"
+            docker run --rm --pull never --platform linux/amd64 --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
+              --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+              --mount "type=bind,src=$bundle/pins.txt,dst=/pins.txt,readonly" \
+              --mount "type=bind,src=$bundle/wheels,dst=/wheels" "$IMAGE" \
+              python -m pip --disable-pip-version-check --no-cache-dir download --index-url https://pypi.org/simple \
+                --retries 1 --timeout 10 --only-binary=:all: --require-hashes --no-deps --dest /wheels -r /pins.txt
+            docker run --rm --pull never --platform linux/amd64 --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --pids-limit 48 --memory 192m --cpus 1 --user 65534:65534 \
+              --tmpfs /tmp:rw,nosuid,nodev,size=32m --tmpfs /deps:rw,nosuid,nodev,size=32m,mode=1777 \
+              --mount "type=bind,src=$bundle,dst=/fixture,readonly" \
+              --env SIDE --env IMAGE --env GITHUB_SHA --env PLAN_SHA --env EXECUTION "$IMAGE" sh -ec '
+                python -m pip --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: \
+                  --find-links /fixture/wheels --require-hashes --no-deps --no-compile --target /deps -r /fixture/pins.txt
+                python -I -B /fixture/contract.py
+              ' > "$work/$SIDE.log"
+          done
+          python3 "$work/control.py" verify "$work"
