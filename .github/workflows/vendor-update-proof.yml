@@ -154,7 +154,9 @@ jobs:
           }
           print("PP_RECEIPT " + stable(receipt).decode())
           PY
-          export PLAN_SHA="$(python3 "$work/control.py" plan "$work")"
+          PLAN_SHA="$(python3 "$work/control.py" plan "$work")"
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ ]]
+          export PLAN_SHA
           docker pull --platform linux/amd64 "$IMAGE"
           for SIDE in base candidate; do
             export SIDE
