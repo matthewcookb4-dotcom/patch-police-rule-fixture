@@ -1,0 +1,1 @@
+Synthetic merge-gate fixture only. This commit intentionally has no Patch Police result.
