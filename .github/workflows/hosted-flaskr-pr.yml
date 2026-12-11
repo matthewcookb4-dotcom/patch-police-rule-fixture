@@ -1,0 +1,83 @@
+name: Patch Police hosted Flaskr fixture (runner only)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [fixture/hosted-flaskr-base-dec10]
+permissions: {}
+jobs:
+  verify-pinned-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      IMAGE: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+    steps:
+      - name: Compare the pinned Flaskr test suite in two offline containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          chmod 755 "$tmp"
+          python3 - "$tmp" <<'PY'
+          import json, os, pathlib, re, sys
+          d=pathlib.Path(sys.argv[1])
+          e=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          p=e['pull_request']; b=p['base']; h=p['head']
+          assert e['repository']['id']==b['repo']['id']==h['repo']['id']==1470310219
+          assert b['ref']=='fixture/hosted-flaskr-base-dec10' and h['ref']=='fixture/hosted-flaskr-candidate-dec10'
+          assert b['sha']=='590b5684a4c49f739d6f10093988397e4114946a' and re.fullmatch('[a-f0-9]{40}',h['sha'])
+          assert p['state']=='open' and not p['merged']
+          for k,v in [('base',b['sha']),('head',h['sha']),('pr',str(p['number']))]: (d/k).write_text(v)
+          PY
+          root=https://raw.githubusercontent.com/matthewcookb4-dotcom/patch-police-rule-fixture
+          curl -fsS --max-time 15 --max-filesize 4096 "$root/$(cat "$tmp/base")/flaskr-fixture.lock" -o "$tmp/baseline.lock"
+          curl -fsS --max-time 15 --max-filesize 4096 "$root/$(cat "$tmp/head")/flaskr-fixture.lock" -o "$tmp/candidate.lock"
+          printf '%s  %s\n' 9655afb83b53a2929b19a18af14bd8db4aba8725addbb26b1dc28a23918488b6 "$tmp/baseline.lock" 516400e08ff10383113f30c668545222d4594310bd3db240fad2f0ddd6dd6b26 "$tmp/candidate.lock" | sha256sum -c -
+          source=ab8149664182b662453a563161aa89013c806dc9
+          curl -fsSL --max-time 20 --max-filesize 3000000 "https://codeload.github.com/pallets/flask/tar.gz/$source" -o "$tmp/source.tar.gz"
+          printf '%s  %s\n' 79c2b933eeb0af9c44973a325cfe9db9ce02e3435d9b1ed8f96b89f8f1b20bdb "$tmp/source.tar.gz" | sha256sum -c -
+          mkdir -m 755 "$tmp/app"
+          tar -xzf "$tmp/source.tar.gz" -C "$tmp/app" --strip-components=3 "flask-$source/examples/tutorial"
+          docker pull --platform linux/amd64 "$IMAGE"
+          for side in baseline candidate; do
+            mkdir -m 755 "$tmp/$side"
+            cp "$tmp/$side.lock" "$tmp/$side/requirements.lock"
+            mkdir -m 777 "$tmp/$side/wheels"
+            docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges --memory 384m --pids-limit 64 --user 65534:65534 \
+              --mount "type=bind,src=$tmp/$side,dst=/fixture" "$IMAGE" \
+              python -m pip --isolated --disable-pip-version-check download --no-cache-dir --only-binary=:all: --require-hashes --no-deps --timeout 10 --retries 1 --dest /fixture/wheels -r /fixture/requirements.lock
+            mkdir -m 777 "$tmp/$side/results"
+            docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 384m --pids-limit 64 --user 65534:65534 \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m \
+              --mount "type=bind,src=$tmp/app,dst=/source,readonly" \
+              --mount "type=bind,src=$tmp/$side,dst=/fixture,readonly" \
+              --mount "type=bind,src=$tmp/$side/results,dst=/results" "$IMAGE" sh -ec '
+                export HOME=/tmp TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+                cp -R /source /tmp/app
+                python -m venv /tmp/v
+                /tmp/v/bin/python -m pip --isolated --disable-pip-version-check install --no-index --find-links /fixture/wheels --require-hashes -r /fixture/requirements.lock
+                /tmp/v/bin/python -m pip --isolated check
+                cd /tmp/app
+                /tmp/v/bin/python -m pytest -q --junitxml=/results/results.xml
+              ' > "$tmp/$side.log" 2>&1
+          done
+          python3 - "$tmp" <<'PY'
+          import hashlib,json,os,pathlib,sys,xml.etree.ElementTree as ET
+          d=pathlib.Path(sys.argv[1]); inventories=[]
+          for side in ('baseline','candidate'):
+            f=d/side/'results/results.xml'
+            assert f.stat().st_size<=100000
+            seen=set()
+            for t in ET.parse(f).iter('testcase'):
+              key=(t.attrib['classname'],t.attrib['name'])
+              assert key not in seen and not any(t.find(tag) is not None for tag in ('failure','error','skipped'))
+              seen.add(key)
+            assert len(seen)==24
+            inventories.append(seen)
+          assert inventories[0]==inventories[1]
+          result={'kind':'hosted_flaskr_runner_only_v1','repo':1470310219,'pr':int((d/'pr').read_text()),'base':(d/'base').read_text(),'head':(d/'head').read_text(),'run':int(os.environ['GITHUB_RUN_ID']),'attempt':int(os.environ['GITHUB_RUN_ATTEMPT']),'before':24,'after':24,'suite':hashlib.sha256(json.dumps(sorted(inventories[0]),separators=(',',':')).encode()).hexdigest(),'merge_authorized':False}
+          msg=json.dumps(result,separators=(',',':'))
+          print('::notice title=Patch Police runner-only evidence::'+msg)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('24 tests passed before and after in separate offline containers. Runner-only evidence; not an App verdict or merge approval.\n\n```json\n'+msg+'\n```\n')
+          PY
